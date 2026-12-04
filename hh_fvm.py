@@ -12,6 +12,7 @@ __all__ = [
     "compute_ionic_currents",
 ]
 
+
 class FVM_HodgkinHuxley:
     def __init__(self, axial_sum):
         self.axial_sum = np.asarray(axial_sum, dtype=float)
@@ -99,22 +100,38 @@ def compute_resting_state(params):
     return v_rest, (float(m_inf), float(h_inf), float(n_inf))
 
 
-def build_morphology(sections, radius=0.0238, dx=0.00125, Ri=35.4):
+def build_morphology(sections, radius=0.0238, Ri=35.4):
     """
-    Compiles a section tree defined by compartment counts (`num_nodes`) into
-    flat FVM arrays and sparse graph connectivity.
+    Compiles a section tree defined by physical branch `length` (cm) and
+    compartment count (`num_nodes`) into flat FVM arrays and sparse graph connectivity.
+    Derives uniform `dx` internally from combined model length and total node count.
 
     Parameters
     ----------
     sections : list of dict
-        Each dict specifies {'name': str, 'parent': str or None, 'num_nodes': int}.
+        Each dict specifies {'name': str, 'parent': str or None, 'length': float (cm), 'num_nodes': int}.
     radius : float
         Uniform axon radius (cm).
-    dx : float
-        Control volume length (cm).
     Ri : float
         Axoplasmic resistivity (ohm*cm).
     """
+    if not sections:
+        raise ValueError("`sections` must contain at least one section.")
+
+    total_length = 0.0
+    total_nodes = 0
+    for sec in sections:
+        name = sec["name"]
+        n = int(sec["num_nodes"])
+        length = float(sec["length"])
+        if n <= 0:
+            raise ValueError(f"Section '{name}' must have num_nodes > 0 (got {n}).")
+        if length <= 0.0:
+            raise ValueError(f"Section '{name}' must have length > 0 (got {length}).")
+        total_length += length
+        total_nodes += n
+
+    dx = total_length / total_nodes
     g_axial = radius / (2.0 * Ri * dx**2)
 
     section_slices = {}
@@ -126,12 +143,18 @@ def build_morphology(sections, radius=0.0238, dx=0.00125, Ri=35.4):
     for sec in sections:
         name = sec["name"]
         n = int(sec["num_nodes"])
-        if n <= 0:
-            raise ValueError(f"Section '{name}' must have num_nodes > 0 (got {n}).")
+        length = float(sec["length"])
+
+        sec_dx = length / n
+        if not np.isclose(sec_dx, dx, rtol=1e-9, atol=1e-12):
+            raise ValueError(
+                f"Section '{name}' has dx={sec_dx:.6g} cm, which differs from "
+                f"overall uniform dx={dx:.6g} cm (total_length / total_nodes)."
+            )
 
         start, end = node_cursor, node_cursor + n
         section_slices[name] = slice(start, end)
-        section_lengths[name] = n * dx
+        section_lengths[name] = length
         section_end_node[name] = end - 1
 
         for k in range(start, end - 1):
@@ -156,7 +179,7 @@ def build_morphology(sections, radius=0.0238, dx=0.00125, Ri=35.4):
     return {
         "num_nodes": num_nodes,
         "dx": dx,
-        "length": num_nodes * dx,
+        "length": total_length,
         "section_lengths": section_lengths,
         "radius": radius,
         "Ri": Ri,
@@ -180,9 +203,9 @@ def get_probe_node(morph, section_name, fraction=0.5):
 
 def run_hh_simulation(
     morph,
+    params,
     clamp_protocols=None,
     current_protocols=None,
-    params=None,
     t_max=40.0,
     dt=0.01,
     absorbing_nodes=None,
@@ -191,7 +214,6 @@ def run_hh_simulation(
     Runs a semi-implicit FVM Hodgkin-Huxley simulation on a compiled morphology.
     Initial resting voltage and gating variables are inferred automatically from `params`.
     """
-    params = HH_PARAMS if params is None else params
     clamp_protocols = clamp_protocols or []
     current_protocols = current_protocols or []
     absorbing_nodes = list(absorbing_nodes) if absorbing_nodes else []
