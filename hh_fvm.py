@@ -35,20 +35,27 @@ class FVM_HodgkinHuxley:
 
     @classmethod
     def gating_rates(cls, V, p):
-        """Computes (m_inf, sum_m), (h_inf, sum_h), and (n_inf, sum_n) at voltage V."""
+        """Computes (m_inf, sum_m), (h_inf, sum_h), and (n_inf, sum_n) at voltage V and temperature T."""
+        T = p.get("T")
+        temp = 6.3 if T is None else float(T)
+        phi = 3.0 ** ((temp - 6.3) / 10.0)
+
         alpha_m = cls._rate_fractional(V, *p["alpha_m"])
         beta_m  = cls._rate_exponential(V, *p["beta_m"])
-        sum_m   = alpha_m + beta_m
+        m_inf   = alpha_m / (alpha_m + beta_m)
+        sum_m   = phi * (alpha_m + beta_m)
 
         alpha_h = cls._rate_exponential(V, *p["alpha_h"])
         beta_h  = cls._rate_inverse_sigmoid(V, *p["beta_h"])
-        sum_h   = alpha_h + beta_h
+        h_inf   = alpha_h / (alpha_h + beta_h)
+        sum_h   = phi * (alpha_h + beta_h)
 
         alpha_n = cls._rate_fractional(V, *p["alpha_n"])
         beta_n  = cls._rate_exponential(V, *p["beta_n"])
-        sum_n   = alpha_n + beta_n
+        n_inf   = alpha_n / (alpha_n + beta_n)
+        sum_n   = phi * (alpha_n + beta_n)
 
-        return (alpha_m / sum_m, sum_m), (alpha_h / sum_h, sum_h), (alpha_n / sum_n, sum_n)
+        return (m_inf, sum_m), (h_inf, sum_h), (n_inf, sum_n)
 
     def step(self, V, gating_vars, p, I_ext, dt):
         m, h, n = gating_vars[:, 0], gating_vars[:, 1], gating_vars[:, 2]
@@ -100,16 +107,21 @@ def compute_resting_state(params):
     return v_rest, (float(m_inf), float(h_inf), float(n_inf))
 
 
-def build_morphology(sections, radius=0.0238, Ri=35.4):
+def build_morphology(sections, num_nodes=800, radius=0.0238, Ri=35.4):
     """
-    Compiles a section tree defined by physical branch `length` (cm) and
+    Compiles a section tree defined by physical branch `length` (cm) and total
     compartment count (`num_nodes`) into flat FVM arrays and sparse graph connectivity.
-    Derives uniform `dx` internally from combined model length and total node count.
+    Derives uniform `dx` internally from combined model length and total node count,
+    allocating equal-sized compartments proportionally across branches.
 
     Parameters
     ----------
     sections : list of dict
-        Each dict specifies {'name': str, 'parent': str or None, 'length': float (cm), 'num_nodes': int}.
+        Each dict specifies {'name': str, 'length': float (cm)}, with optional
+        'has_connection': 'parent' | 'daughter' | None and
+        'connection': str or None (name of the linked section).
+    num_nodes : int
+        Total number of equal-sized control volumes across the entire morphology.
     radius : float
         Uniform axon radius (cm).
     Ri : float
@@ -118,57 +130,108 @@ def build_morphology(sections, radius=0.0238, Ri=35.4):
     if not sections:
         raise ValueError("`sections` must contain at least one section.")
 
+    total_nodes = int(num_nodes)
+    if total_nodes <= 0:
+        raise ValueError(f"`num_nodes` must be > 0 (got {num_nodes}).")
+
+    section_names = [sec["name"] for sec in sections]
+    if len(set(section_names)) != len(section_names):
+        raise ValueError("Section names in `sections` must be unique.")
+    name_set = set(section_names)
+
     total_length = 0.0
-    total_nodes = 0
     for sec in sections:
         name = sec["name"]
-        n = int(sec["num_nodes"])
         length = float(sec["length"])
-        if n <= 0:
-            raise ValueError(f"Section '{name}' must have num_nodes > 0 (got {n}).")
         if length <= 0.0:
             raise ValueError(f"Section '{name}' must have length > 0 (got {length}).")
         total_length += length
-        total_nodes += n
+
+        role = sec.get("has_connection", None)
+        target = sec.get("connection", None)
+        if role not in ("parent", "daughter", None):
+            raise ValueError(
+                f"Section '{name}' has invalid has_connection={role!r}; "
+                "expected 'parent', 'daughter', or None."
+            )
+        if role is None and target is not None:
+            raise ValueError(
+                f"Section '{name}' specifies connection={target!r} while has_connection is None."
+            )
+        if role is not None:
+            if not target or target not in name_set:
+                raise ValueError(
+                    f"Section '{name}' has has_connection={role!r} with unknown connection={target!r}."
+                )
+            if target == name:
+                raise ValueError(f"Section '{name}' cannot connect to itself.")
+
+    if total_nodes < len(sections):
+        raise ValueError(
+            f"`num_nodes` ({total_nodes}) must be at least the number of sections ({len(sections)})."
+        )
 
     dx = total_length / total_nodes
-    g_axial = radius / (2.0 * Ri * dx**2)
+    ## Double-checking the units here
+    g_axial = 1000 * radius / (2.0 * Ri * dx**2)
+    #g_axial = radius / (2.0 * Ri * dx**2)
+
+    section_node_counts = []
+    assigned_nodes = 0
+    for idx, sec in enumerate(sections):
+        length = float(sec["length"])
+        if idx < len(sections) - 1:
+            n = max(1, int(round(length / dx)))
+            remaining_sections = len(sections) - idx - 1
+            n = min(n, total_nodes - assigned_nodes - remaining_sections)
+            assigned_nodes += n
+        else:
+            n = total_nodes - assigned_nodes
+        section_node_counts.append(n)
 
     section_slices = {}
     section_lengths = {}
+    section_start_node = {}
     section_end_node = {}
     undirected_edges = []
+    seen_pairs = set()
+
+    def add_undirected_edge(u, v):
+        if u == v:
+            return
+        pair = (u, v) if u < v else (v, u)
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            undirected_edges.append((u, v))
 
     node_cursor = 0
-    for sec in sections:
+    for sec, n in zip(sections, section_node_counts):
         name = sec["name"]
-        n = int(sec["num_nodes"])
         length = float(sec["length"])
-
-        sec_dx = length / n
-        if not np.isclose(sec_dx, dx, rtol=1e-9, atol=1e-12):
-            raise ValueError(
-                f"Section '{name}' has dx={sec_dx:.6g} cm, which differs from "
-                f"overall uniform dx={dx:.6g} cm (total_length / total_nodes)."
-            )
 
         start, end = node_cursor, node_cursor + n
         section_slices[name] = slice(start, end)
         section_lengths[name] = length
+        section_start_node[name] = start
         section_end_node[name] = end - 1
 
         for k in range(start, end - 1):
-            undirected_edges.append((k, k + 1))
-
-        if sec["parent"] is not None:
-            parent_node = section_end_node[sec["parent"]]
-            undirected_edges.append((parent_node, start))
+            add_undirected_edge(k, k + 1)
 
         node_cursor = end
 
-    num_nodes = node_cursor
+    for sec in sections:
+        name = sec["name"]
+        role = sec.get("has_connection", None)
+        target = sec.get("connection", None)
+        if role == "daughter":
+            add_undirected_edge(section_start_node[name], section_end_node[target])
+        elif role == "parent":
+            add_undirected_edge(section_end_node[name], section_start_node[target])
+
+    final_num_nodes = node_cursor
     edge_rows, edge_cols = [], []
-    degrees = np.zeros(num_nodes, dtype=int)
+    degrees = np.zeros(final_num_nodes, dtype=int)
 
     for i, j in undirected_edges:
         edge_rows.extend([i, j])
@@ -177,7 +240,7 @@ def build_morphology(sections, radius=0.0238, Ri=35.4):
         degrees[j] += 1
 
     return {
-        "num_nodes": num_nodes,
+        "num_nodes": final_num_nodes,
         "dx": dx,
         "length": total_length,
         "section_lengths": section_lengths,
@@ -191,6 +254,7 @@ def build_morphology(sections, radius=0.0238, Ri=35.4):
         "edge_g": np.full(len(edge_rows), g_axial, dtype=float),
         "section_slices": section_slices,
     }
+
 
 
 def get_probe_node(morph, section_name, fraction=0.5):
